@@ -5,9 +5,9 @@ from typing import List, Dict, Any, Optional, Union
 import torch
 from PIL import Image
 import io
-import uvicorn
 import asyncio
 import os
+from contextlib import asynccontextmanager
 import numpy as np
 from transformers.utils.import_utils import is_flash_attn_2_available
 from colpali_engine.models import ColQwen2_5, ColQwen2_5_Processor
@@ -42,6 +42,9 @@ class MultimodalQuery(BaseModel):
     text_namespace: str = Field(default="default")
     image_namespace: str = Field(default="images")
 
+class SocialCrawlRequest(BaseModel):
+    urls: List[str] = Field(..., description="URLs to extract social links from")
+
 class SearchResult(BaseModel):
     type: str = Field(..., description="Result type: text, image, or crawled")
     content: Union[str, Dict[str, Any]] = Field(..., description="Result content")
@@ -58,6 +61,17 @@ class ImageEmbedding:
     embedding: np.ndarray
     metadata: Dict[str, Any]
     image_path: str
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    model_manager = ModelManager()
+    await model_manager.initialize()
+    app.state.model_manager = model_manager
+    logger.info("API started successfully")
+    yield
+    # Shutdown
+    logger.info("API shutting down")
 
 class ModelManager:
     """Singleton model manager for multimodal embeddings"""
@@ -172,7 +186,8 @@ class MultimodalSearchAPI:
         self.app = FastAPI(
             title="Multimodal Search API",
             description="Combined text, image search and web crawler with multimodal embeddings",
-            version="1.0.0"
+            version="1.0.0",
+            lifespan=lifespan
         )
         
         self.crawler = CrawlerService(max_concurrent=10, upsert_batch_size=20)
@@ -182,14 +197,9 @@ class MultimodalSearchAPI:
     def setup_routes(self):
         """Setup all API routes"""
         
-        @self.app.on_event("startup")
-        async def startup():
-            await self.image_engine.model_manager.initialize()
-            logger.info("API started successfully")
-        
         @self.app.get("/health")
         async def health():
-            return {"status": "healthy", "models_loaded": self.image_engine.model_manager.model is not None}
+            return {"status": "healthy", "models_loaded": hasattr(self.app.state, 'model_manager')}
         
         @self.app.post("/search/text", response_model=List[SearchResult])
         async def search_text(query: SearchQuery) -> List[SearchResult]:
@@ -286,11 +296,11 @@ class MultimodalSearchAPI:
             }
         
         @self.app.post("/crawl/social")
-        async def crawl_social_links(urls: List[str] = Field(..., description="URLs to extract social links from")):
+        async def crawl_social_links(request: SocialCrawlRequest):
             """Extract social media links from URLs"""
             try:
-                social_results = await self.crawler.scrape_social_links_only(urls)
-                return {"social_links": social_results, "total_urls_processed": len(urls)}
+                social_results = await self.crawler.scrape_social_links_only(request.urls)
+                return {"social_links": social_results, "total_urls_processed": len(request.urls)}
             except Exception as e:
                 logger.error(f"Social crawl failed: {e}")
                 raise HTTPException(status_code=500, detail=str(e))
@@ -335,15 +345,56 @@ class MultimodalSearchAPI:
 def create_app() -> FastAPI:
     """Create and configure the FastAPI app"""
     api = MultimodalSearchAPI()
-    return api.app 
+    return api.app
 
-app = create_app()
 # CLI runner
 if __name__ == "__main__":
+    import uvicorn
+    
+    app = create_app()
+    
     uvicorn.run(
-        "main:app",
+        app,
         host="0.0.0.0",
         port=8888,
-        reload=True,
-        workers=4
+        reload=False,
+        workers=1,  # Single worker for model consistency
+        log_level="info"
     )
+
+# Usage example:
+"""
+# Start server
+python api.py
+
+# Text search
+curl -X POST "http://localhost:8000/search/text" \
+     -H "Content-Type: application/json" \
+     -d '{"query": "artificial intelligence", "limit": 10}'
+
+# Upload images
+curl -X POST "http://localhost:8000/images/upload" \
+     -F "files=@image1.jpg" \
+     -F "files=@image2.jpg" \
+     -F "namespace=products"
+
+# Image search
+curl -X POST "http://localhost:8000/search/images" \
+     -H "Content-Type: application/json" \
+     -d '{"query": "red car", "namespace": "products", "limit": 5}'
+
+# Multimodal search
+curl -X POST "http://localhost:8000/search/multimodal" \
+     -H "Content-Type: application/json" \
+     -d '{"text_query": "AI research", "image_query": "neural network diagram", "text_limit": 10, "image_limit": 5}'
+
+# Start crawling
+curl -X POST "http://localhost:8000/crawl/start" \
+     -H "Content-Type: application/json" \
+     -d '{"query": "machine learning", "namespace": "ml_content", "limit": 100}'
+
+# Social crawl
+curl -X POST "http://localhost:8000/crawl/social" \
+     -H "Content-Type: application/json" \
+     -d '{"urls": ["https://example.com", "https://company.com"]}'
+"""
